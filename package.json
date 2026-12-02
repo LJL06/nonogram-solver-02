@@ -1,0 +1,1 @@
+{"description":"Nonogram solver for make.fun's nonogram-solver-01-run-20261202 bounty: complete DP line solving as the propagator of a CDCL search with placement probing.","license":"MIT","name":"nonogram-solver","type":"module","version":"1.0.0"}
