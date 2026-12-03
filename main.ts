@@ -22,6 +22,12 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // v2 nonogram solver: CDCL over cell + block-start/prefix variables with a
 // DP line propagator (lazy clause generation with witness reasons).
 
+// v2 nonogram solver: CDCL over cell + block-start/prefix variables with a
+// DP line propagator (lazy clause generation with witness reasons).
+
+// v2 nonogram solver: CDCL over cell + block-start/prefix variables with a
+// DP line propagator (lazy clause generation with witness reasons).
+
 const UNKNOWN = 0, FILLED = 1, EMPTY = 2;
 let work = 0, workLimit = Infinity;
 class BudgetExceeded extends Error {}
@@ -220,17 +226,12 @@ function solveLineW(clue, cells, n, wantCounts) {
     }
     starts.push(startsFlat.subarray(off, sfLen));
   }
-  for (let j = 0; j <= k; j++) {
-    const row = j * STRIDE;
-    for (let pos = 0; pos <= n; pos++) G[row + pos] = F[row + pos];
-  }
-  for (let j = 1; j <= k; j++) {
-    const L = clue[j - 1], row = j * STRIDE, prev = (j - 1) * STRIDE;
-    for (let pos = minEnd[j] - 1; pos <= n; pos++) {
-      if (!G[row + pos] && F[prev + pos - L] && preE[pos] - preE[pos - L] === 0) G[row + pos] = 1;
-    }
-  }
-  let Gs; if (DEBUG) { Gs = G.slice(0, (k + 1) * STRIDE); } else { poolG.set(G.subarray(0, (k + 1) * STRIDE)); Gs = poolG; }
+  const gVal = (j, pos) => {
+    if (Fs[j * STRIDE + pos]) return 1;
+    if (j === 0) return 0;
+    const L = clue[j - 1];
+    return pos - L >= 0 && Fs[(j - 1) * STRIDE + pos - L] && preEs[pos] - preEs[pos - L] === 0 ? 1 : 0;
+  };
   function whyG(j, pos) {
     let w = whyF(j, pos);
     if (j > 0) {
@@ -249,13 +250,17 @@ function solveLineW(clue, cells, n, wantCounts) {
     if (cells[pos] !== UNKNOWN) continue;
     const canF = cover > 0;
     let canE = false;
-    for (let j = 0; j <= k; j++) if (G[j * STRIDE + pos] && B[j * STRIDE + pos + 1]) { canE = true; break; }
+    for (let j = 0; j <= k; j++) {
+      if (!Bs[j * STRIDE + pos + 1]) continue;
+      if (Fs[j * STRIDE + pos]) { canE = true; break; }
+      if (j > 0) { const L = clue[j - 1]; if (pos - L >= 0 && Fs[(j - 1) * STRIDE + pos - L] && preEs[pos] - preEs[pos - L] === 0) { canE = true; break; } }
+    }
     if (!canF && !canE) {
       let w = [0, 0, 0];
       for (let j = 0; j < k; j++) for (let s = Math.max(minEnd[j], pos - clue[j] + 1); s <= Math.min(maxStart[j], pos); s++)
         w = orW(w, whyStartForbidden(j, s));
       for (let j = 0; j <= k; j++) {
-        w = orW(w, !Gs[j * STRIDE + pos] ? whyG(j, pos) : whyB(j, pos + 1));
+        w = orW(w, !gVal(j, pos) ? whyG(j, pos) : whyB(j, pos + 1));
       }
       return { conflict: w };
     }
@@ -268,7 +273,7 @@ function solveLineW(clue, cells, n, wantCounts) {
     if (witMemo.has(key)) return witMemo.get(key);
     let w = [0, 0, 0];
     if (val === FILLED) {
-      for (let j = 0; j <= k; j++) w = orW(w, !Gs[j * STRIDE + pos] ? whyG(j, pos) : whyB(j, pos + 1));
+      for (let j = 0; j <= k; j++) w = orW(w, !gVal(j, pos) ? whyG(j, pos) : whyB(j, pos + 1));
     } else {
       for (let j = 0; j < k; j++) for (let s = Math.max(minEnd[j], pos - clue[j] + 1); s <= Math.min(maxStart[j], pos); s++)
         w = orW(w, whyStartForbidden(j, s));
@@ -446,12 +451,14 @@ class Solver2 {
     this.trailLim = [];
     this.qhead = 0;
     this.clauses = []; // {lits:Int32Array, lbd, act, learnt, deleted}
+    this.clauseLits = [];
+    this.clauseDeleted = new Uint8Array(1 << 20);
     this.watchers = Array.from({ length: nv * 2 }, () => []);
     this.binWatchers = Array.from({ length: nv * 2 }, () => []);
     this.heap = []; this.heapPos = new Int32Array(nv).fill(-1);
     this.heapP = []; this.heapPosP = new Int32Array(nv).fill(-1);
     this.varInc = 1;
-    this.conflicts = 0; this.decisions = 0; this.propagations = 0; this.dpRuns = 0; this.dpHits = 0; this.witEntries = 0; this.shrinkCache = new Map(); this.shrinkTestsLeft = 0; this.shrinkCells = new Int8Array(128); this.keyCodes = new Uint8Array(128); this.feasScratch = new Uint8Array(128);
+    this.conflicts = 0; this.decisions = 0; this.propagations = 0; this.dpRuns = 0; this.dpHits = 0; this.witEntries = 0; this.shrinkCache = new Map(); this.shrinkTestsLeft = 0; this.implCache = new Map(); this.shrinkCells = new Int8Array(128); this.keyCodes = new Uint8Array(128); this.feasScratch = new Uint8Array(128);
     this.tClause = 0; this.tDP = 0; this.tAnalyze = 0; this.lbdSum = 0; this.lenSum = 0; this.reduces = 0; this.deletedCount = 0;
     this.seen = new Uint8Array(nv);
     this.lbdQueue = new Float64Array(50); this.lbdQHead = 0; this.lbdQCount = 0; this.lbdQSum = 0;
@@ -488,6 +495,7 @@ class Solver2 {
     const cid = this.clauses.length;
     const arr = Int32Array.from(lits);
     this.clauses.push({ lits: arr, lbd, act: 0, learnt, deleted: false });
+    this.clauseLits.push(arr);
     if (arr.length === 1) {
       this.watchers[arr[0] ^ 1].push(cid, arr[0]);
     } else if (arr.length === 2) {
@@ -645,7 +653,7 @@ class Solver2 {
       const bws = this.binWatchers[p];
       for (let i = 0; i < bws.length; i += 2) {
         const other = bws[i], cid = bws[i + 1];
-        if (this.clauses[cid].deleted) continue;
+        if (this.clauseDeleted[cid]) continue;
         const ov = lv(other);
         if (ov === 1) continue;
         if (ov === -1) return cid;
@@ -656,9 +664,8 @@ class Solver2 {
       while (i < ws.length) {
         const cid = ws[i], blocker = ws[i + 1];
         if (lv(blocker) === 1) { ws[j] = cid; ws[j + 1] = blocker; i += 2; j += 2; continue; }
-        const clause = this.clauses[cid];
-        if (clause.deleted) { i += 2; continue; }
-        const lits = clause.lits;
+        if (this.clauseDeleted[cid]) { i += 2; continue; }
+        const lits = this.clauseLits[cid];
         // ensure lits[1] is the watched literal that became false (p^1)
         if (lits[0] === (p ^ 1)) { lits[0] = lits[1]; lits[1] = p ^ 1; }
         // lits[1] is false now
@@ -957,6 +964,15 @@ class Solver2 {
     return starts;
   }
   dpImplicationHolds(lineIdx, lit, reasonLits) {
+    const tkey = lineIdx + ':' + lit + ':' + reasonLits.join(',');
+    const thit = this.implCache.get(tkey);
+    if (thit !== undefined) { work += 300; return thit; }
+    const r = this.dpImplicationHoldsRaw(lineIdx, lit, reasonLits);
+    if (this.implCache.size > 300000) this.implCache.clear();
+    this.implCache.set(tkey, r);
+    return r;
+  }
+  dpImplicationHoldsRaw(lineIdx, lit, reasonLits) {
     const ln = this.lines[lineIdx];
     const cells2 = this.shrinkCells;
     cells2.fill(0, 0, ln.n);
@@ -1343,7 +1359,7 @@ class Solver2 {
     for (const lit of this.trail) { const r = this.reason[lit >> 1]; if (r >= 0) locked.add(r); }
     for (let i = keep; i < learnt.length; i++) {
       const c = this.clauses[learnt[i]];
-      if (c.lits.length > 2 && c.lbd > 2 && !locked.has(learnt[i])) { c.deleted = true; this.deletedCount++; }
+      if (c.lits.length > 2 && c.lbd > 2 && !locked.has(learnt[i])) { c.deleted = true; this.clauseDeleted[learnt[i]] = 1; this.deletedCount++; }
     }
     for (const cid of learnt) this.clauses[cid].act *= 0.5;
     this.learntLimit = Math.floor(this.learntLimit * (1.3)) + 500;
@@ -1421,6 +1437,7 @@ class Solver2 {
       }
       work += this.lines.length * 4000;
     }
+    this.cellBelief = belief;
     for (let v = 0; v < N; v++) this.phase[v] = belief[v] >= 0.5 ? 1 : -1;
     for (const ln of this.lines) {
       const res = lastLineRes.get(ln);
@@ -1473,8 +1490,8 @@ class Solver2 {
     }
     return 0;
   }
-  probePhase(workBudget) {
-    const startWork = work;
+  probePhase(maxProbes) {
+    let probes = 0;
     let gained = 0;
     for (let round = 0; round < 3; round++) {
       const cands = [];
@@ -1490,16 +1507,18 @@ class Solver2 {
       cands.sort((a, b) => a[0] - b[0]);
       let roundGained = 0;
       for (const [, v, p] of cands) {
-        if (work - startWork > workBudget) break;
+        if (probes >= maxProbes) break;
         if (this.val[v] !== 0) continue;
+        probes++;
         const lit = p >= 0.5 ? v * 2 + 1 : v * 2;
         const r = this.probeOne(lit);
         if (r < 0) return -1;
         if (r > 0) { roundGained++; gained++; }
       }
       if (roundGained === 0) break;
-      if (work - startWork > workBudget) break;
+      if (probes >= maxProbes) break;
     }
+    this.probeCount = (this.probeCount || 0) + probes;
     return gained;
   }
   countPlacements(ln, cells2, cap) {
@@ -1590,8 +1609,8 @@ class Solver2 {
     }
     return 0;
   }
-  probePlacementsPhase(workBudget) {
-    const startWork = work;
+  probePlacementsPhase(maxPlacements) {
+    let probed = 0;
     let gained = 0;
     for (let round = 0; round < 2; round++) {
       const cands = [];
@@ -1608,7 +1627,7 @@ class Solver2 {
       cands.sort((a, b) => a[0] - b[0]);
       let roundGained = 0;
       for (const [, li] of cands) {
-        if (work - startWork > workBudget) break;
+        if (probed >= maxPlacements) break;
         const ln = this.lines[li];
         for (let i = 0; i < ln.n; i++) {
           const v = this.val[ln.cells[i]];
@@ -1617,28 +1636,30 @@ class Solver2 {
         const placements = this.enumPlacements(ln, this.lineBuf, 256);
         const alive = [];
         for (const p of placements) {
-          if (work - startWork > workBudget) break;
+          if (probed >= maxPlacements) break;
+          probed++;
           const r = this.probePlacement(ln, p);
           if (r < 0) return -1;
           if (r === 2) alive.push(p);
           if (r === 1) { roundGained++; gained++; }
         }
-        if (alive.length > 0 && alive.length < placements.length && work - startWork <= workBudget) {
+        if (alive.length > 0 && alive.length < placements.length && probed < maxPlacements) {
           // common cells across alive placements: probe their negation
           const coverCount = new Int32Array(ln.n);
           for (const p of alive) {
             for (let j = 0; j < ln.k; j++) for (let t = p[j]; t < p[j] + ln.clue[j]; t++) coverCount[t]++;
           }
           let probed = 0;
-          for (let pos = 0; pos < ln.n && probed < 40; pos++) {
-            if (work - startWork > workBudget) break;
+          let ccProbed = 0;
+          for (let pos = 0; pos < ln.n && ccProbed < 40; pos++) {
+            if (probed >= maxPlacements) break;
             const cv = ln.cells[pos];
             if (this.val[cv] !== 0) continue;
             let lit = -1;
             if (coverCount[pos] === alive.length) lit = cv * 2 + 1; // probe empty
             else if (coverCount[pos] === 0) lit = cv * 2; // probe filled
             if (lit < 0) continue;
-            probed++;
+            ccProbed++; probed++;
             const r = this.probeOne(lit);
             if (r < 0) return -1;
             if (r > 0) { roundGained++; gained++; }
@@ -1646,7 +1667,7 @@ class Solver2 {
         }
       }
       if (roundGained === 0) break;
-      if (work - startWork > workBudget) break;
+      if (probed >= maxPlacements) break;
     }
     return gained;
   }
@@ -1657,17 +1678,19 @@ class Solver2 {
         if (!this.enqueue(u, -3)) return false;
       }
       this.initPhases();
+      
       let conflict = this.propagate();
       if (conflict) { console.error('ROOT CONFLICT lits=', conflict.slice(0,40), 'trail=', this.trail); return false; }
-      const probeBudget = 40000000;
+      const probeBudget = 1500;
       if (probeBudget > 0) {
         const pr = this.probePhase(probeBudget);
         if (pr < 0) return false;
         this.probeWorkUsed = work;
-        const ppBudget = 60000000;
+        const ppBudget = 400;
         if (ppBudget > 0) {
           const pr2 = this.probePlacementsPhase(ppBudget);
           if (pr2 < 0) return false;
+          console.error('placement probe gained', pr2, 'work', work, 'trail0', this.trail.length);
         }
       }
       let learntCount = 0;
@@ -1697,7 +1720,7 @@ class Solver2 {
           } else {
             const cid = this.addClause(learnt, true, lbd);
             const cap = 120;
-            if (cap > 0 && learnt.length > cap && lbd > 6) { this.clauses[cid].deleted = true; this.deletedCount++; }
+            if (cap > 0 && learnt.length > cap && lbd > 6) { this.clauses[cid].deleted = true; this.clauseDeleted[cid] = 1; this.deletedCount++; }
             this.enqueue(learnt[0], cid);
             learntCount++;
           }
@@ -1723,19 +1746,19 @@ class Solver2 {
                 this.cancelUntil(0);
                 this.confSinceRestart = 0;
                 this.lbdQCount = 0; this.lbdQSum = 0; this.lbdQHead = 0;
-                if (this.probeWorkUsed !== undefined && this.conflicts - (this.lastProbeConf || 0) > 6000 && this.probeWorkUsed < probeBudget * 2.5) {
+                if (this.probeWorkUsed !== undefined && this.conflicts - (this.lastProbeConf || 0) > 6000 && this.probeCount < probeBudget * 3) {
                   this.lastProbeConf = this.conflicts;
-                  const pr = this.probePhase(12000000);
+                  const pr = this.probePhase(400);
                   if (pr < 0) return false;
                   this.probeWorkUsed = work;
                 }
-                if (false && this.conflicts - (this.lastRefreshConf || 0) > 12000) {
+                if (true && this.conflicts - (this.lastRefreshConf || 0) > (3000)) {
                   this.lastRefreshConf = this.conflicts;
                   this.refreshPhases();
                 }
-                if (this.conflicts - (this.lastPProbeConf || 0) > 8000) {
+                if (this.conflicts - (this.lastPProbeConf || 0) > (4000)) {
                   this.lastPProbeConf = this.conflicts;
-                  const pr3 = this.probePlacementsPhase(20000000);
+                  const pr3 = this.probePlacementsPhase(100000);
                   if (pr3 < 0) return false;
                 }
               }
@@ -1803,7 +1826,6 @@ function parsePuzzle(text) {
   return new Solver2(W, H, rows, cols);
 }
 
-
 // ---------------------------------------------------------------------------
 // Driver: solve every puzzle in INPUT_DIR, writing format-valid placeholders
 // first so a timeout or failure on one grid never loses the others. Budgets
@@ -1812,7 +1834,7 @@ function parsePuzzle(text) {
 // large grids are attempted smallest-first, concentrating the remaining
 // budget on one grid at a time, with leftover redistributed to unsolved
 // large grids in later passes.
-const TOTAL_WORK_BUDGET = 1_200_000_000;
+const TOTAL_WORK_BUDGET = 1_300_000_000;
 
 function writeSolution(id, solver) {
   mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
@@ -1850,16 +1872,27 @@ function main() {
   };
   const small = order.filter((id) => sizes.get(id) <= 2500);
   const large = order.filter((id) => sizes.get(id) > 2500);
+  const rootUnknowns = (id) => {
+    try {
+      const s = parsePuzzle(texts.get(id));
+      s.initPhases();
+      let ent = 0;
+      for (let v = 0; v < s.N; v++) { const q = s.cellBelief[v]; ent += -(q * Math.log2(q) + (1 - q) * Math.log2(1 - q)); }
+      return ent;
+    } catch { return Number.MAX_SAFE_INTEGER; }
+  };
+  const diffs = new Map(large.map((id) => [id, rootUnknowns(id)]));
+  const largeOrder = large.slice().sort((a, b) => diffs.get(a) - diffs.get(b));
   small.forEach((id, i) => {
     const reserve = 25_000_000 * (small.length - i - 1);
     attempt(id, Math.max(0, remaining - reserve));
   });
-  for (const id of large) {
+  for (const id of largeOrder) {
     if (remaining <= 0) break;
-    attempt(id, Math.min(remaining, 1_150_000_000));
+    attempt(id, Math.min(remaining, 1_100_000_000));
   }
   for (let pass = 0; pass < 2; pass++) {
-    const unsolved = large.filter((id) => !solved.has(id));
+    const unsolved = largeOrder.filter((id) => !solved.has(id));
     if (unsolved.length === 0 || remaining <= 0) break;
     for (const id of unsolved) {
       if (remaining <= 0) break;

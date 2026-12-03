@@ -6,7 +6,7 @@
 
 Entry for make.fun's [nonogram-solver-01-run-20261202](https://make.fun/bounty/nonogram-solver-01-run-20261202) bounty ("Build the best nonogram solver, 2 December 2026").
 
-## Method (v2)
+## Method (v2.1)
 
 CDCL search over cell variables plus block-start (S) and prefix
 (P: start <= s) variables in an order encoding, with a complete DP line
@@ -23,10 +23,12 @@ propagator run as lazy clause generation:
   tie-breaking; Glucose-style adaptive restarts.
 - **Decisions**: VSIDS branching on P variables, phases from damped
   belief-propagation line marginals, then phase saving.
-- **Probing**: budgeted single-literal probes at the root and at restarts,
+- **Probing**: candidate-count-budgeted single-literal probes at the root and at restarts,
   plus whole-placement probes of narrow lines — dead placements become
   learnt clauses and cells common to all surviving placements are probed
   in turn, turning survivors' agreement into level-0 implications.
+- **Ordering**: large grids are attempted easiest-first by belief-propagation
+  entropy of the root marginals, concentrating the budget on one grid at a time.
 - **Budgeting**: deterministic work-unit budget (no clock reads in any
   decision), allocated smallest-grid-first with the remaining budget
   concentrated on one large grid at a time, so output is byte-identical
