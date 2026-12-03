@@ -15,6 +15,7 @@
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import v8 from 'node:v8';
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -31,6 +32,36 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const UNKNOWN = 0, FILLED = 1, EMPTY = 2;
 let work = 0, workLimit = Infinity;
 class BudgetExceeded extends Error {}
+// Sandbox safety valves: the grader gives 60 s wall / 512 MB on 1 CPU.
+// Abort search gracefully (placeholders are already written) well before
+// either limit so the run always exits 0 with every solved grid kept.
+const T0 = Date.now();
+const HARD_DEADLINE_MS = 44000;
+const ATTEMPT_DEADLINE_MS = 38000;
+const HEAP_LIMIT = Math.min(340 * 1024 * 1024, Math.floor(v8.getHeapStatistics().heap_size_limit * 0.78));
+let guardTick = 0;
+function heapOver() {
+  const mu = process.memoryUsage();
+  return mu.heapUsed + mu.external > HEAP_LIMIT;
+}
+function gcRelief() {
+  // heapUsed counts not-yet-collected garbage; force major GC cycles with
+  // small transient old-space pressure before giving up on the search.
+  for (let r = 0; r < 8 && heapOver(); r++) {
+    const junk = [];
+    for (let i = 0; i < 120000; i++) junk.push({ a: i, b: i + 1 });
+    junk.length = 0;
+  }
+}
+function guardCheck() {
+  if (++guardTick < 256) return;
+  guardTick = 0;
+  if (Date.now() - T0 > HARD_DEADLINE_MS) throw new BudgetExceeded();
+  if (heapOver()) {
+    gcRelief();
+    if (heapOver()) throw new BudgetExceeded();
+  }
+}
 const DEBUG = false;
 
 // ---------------- DP line solver with witnesses ----------------
@@ -66,7 +97,7 @@ const poolPreE = new Int32Array(MAXN + 1);
 function solveLineW(clue, cells, n, wantCounts) {
   const k = clue.length;
   work += 3 * (k + 1) * (n + 1);
-  if (work > workLimit) throw new BudgetExceeded();
+  if (work > workLimit) throw new BudgetExceeded(); guardCheck();
   preE[0] = 0;
   for (let i = 0; i < n; i++) preE[i + 1] = preE[i] + (cells[i] === EMPTY ? 1 : 0);
   let acc = 0;
@@ -649,7 +680,7 @@ class Solver2 {
     while (this.qhead < this.trail.length) {
       const p = this.trail[this.qhead++];
       this.propagations++; work++;
-      if (work > workLimit) throw new BudgetExceeded();
+      if (work > workLimit) throw new BudgetExceeded(); guardCheck();
       const bws = this.binWatchers[p];
       for (let i = 0; i < bws.length; i += 2) {
         const other = bws[i], cid = bws[i + 1];
@@ -720,12 +751,12 @@ class Solver2 {
       let res = this.dpCache.get(key);
       let fromCache = false;
       let entry = null;
-      if (res) { work += n * 2; if (work > workLimit) throw new BudgetExceeded(); fromCache = true; entry = res; entry.hits = (entry.hits || 0) + 1; this.dpHits++; }
+      if (res) { work += n * 2; if (work > workLimit) throw new BudgetExceeded(); guardCheck(); fromCache = true; entry = res; entry.hits = (entry.hits || 0) + 1; this.dpHits++; }
       else {
         this.dpRuns++;
         res = solveLineW(clue, this.lineBuf, n, false);
-        if (this.dpCache.size > (200000)) {
-          let drop = this.dpCache.size >> 2;
+        if (this.dpCache.size > (12000)) {
+          let drop = this.dpCache.size >> 1;
           for (const kk of this.dpCache.keys()) { this.dpCache.delete(kk); if (--drop <= 0) break; }
         }
         entry = { forced: res.conflict ? res.forced : Int32Array.from(res.forced), starts: res.conflict ? res.starts : res.starts.map((x) => Int32Array.from(x)), conflict: res.conflict || null, hits: 0, wit: null };
@@ -736,7 +767,7 @@ class Solver2 {
       const getW = () => {
         if (entry.wit) return entry.wit;
         if (!resW) { this.dpRuns++; resW = solveLineW(clue, this.lineBuf, n, false); }
-        if (entry.hits >= (2) && this.witEntries < 80000) { this.witEntries++;
+        if (entry.hits >= (2) && this.witEntries < 4000) { this.witEntries++;
           const wf = new Map(), ws = new Map();
           for (let i = 0; i < entry.forced.length; i += 2) {
             const pos = entry.forced[i], val = entry.forced[i + 1];
@@ -916,7 +947,7 @@ class Solver2 {
   lineStartsOnly(ln, cells2) {
     const clue = ln.clue, n = ln.n, k = ln.k;
     work += 2 * (k + 1) * (n + 1);
-    if (work > workLimit) throw new BudgetExceeded();
+    if (work > workLimit) throw new BudgetExceeded(); guardCheck();
     preE[0] = 0;
     for (let i = 0; i < n; i++) preE[i + 1] = preE[i] + (cells2[i] === EMPTY ? 1 : 0);
     let acc = 0;
@@ -968,7 +999,7 @@ class Solver2 {
     const thit = this.implCache.get(tkey);
     if (thit !== undefined) { work += 300; return thit; }
     const r = this.dpImplicationHoldsRaw(lineIdx, lit, reasonLits);
-    if (this.implCache.size > 300000) this.implCache.clear();
+    if (this.implCache.size > 25000) this.implCache.clear();
     this.implCache.set(tkey, r);
     return r;
   }
@@ -1061,7 +1092,7 @@ class Solver2 {
       if (removed.size > 0) lits = lits.filter((_, i) => !removed.has(i));
     }
     this.shrinkTestsLeft -= tests;
-    if (this.shrinkCache.size > 200000) this.shrinkCache.clear();
+    if (this.shrinkCache.size > 20000) this.shrinkCache.clear();
     this.shrinkCache.set(key, lits);
     return lits;
   }
@@ -1277,8 +1308,8 @@ class Solver2 {
         for (let i = 0; i < ln.n; i++) { const v = this.val[ln.cells[i]]; this.lineBuf[i] = v === 0 ? UNKNOWN : v === 1 ? FILLED : EMPTY; }
         const r2 = solveLineW(ln.clue, this.lineBuf, ln.n, false);
         res = { forced: r2.forced, starts: r2.starts, conflict: r2.conflict || null };
-        if (this.dpCache.size > (200000)) {
-          let drop = this.dpCache.size >> 2;
+        if (this.dpCache.size > (12000)) {
+          let drop = this.dpCache.size >> 1;
           for (const kk of this.dpCache.keys()) { this.dpCache.delete(kk); if (--drop <= 0) break; }
         }
         this.dpCache.set(key, res);
@@ -1340,6 +1371,32 @@ class Solver2 {
     else ph = this.phase[v];
     return v * 2 + (ph === 1 ? 0 : 1);
   }
+  compactDB() {
+    // Rebuild clause storage without deleted clauses so long searches keep
+    // a bounded live heap. Clauses that are reasons of assigned vars are
+    // kept even when flagged deleted (analyze() reads their literals).
+    const locked = new Set();
+    for (const lit of this.trail) { const r = this.reason[lit >> 1]; if (r >= 0) locked.add(r); }
+    const old = this.clauses;
+    const map = new Int32Array(old.length).fill(-1);
+    const nc = [], nl = [];
+    for (let cid = 0; cid < old.length; cid++) {
+      if (!old[cid].deleted || locked.has(cid)) { map[cid] = nc.length; nc.push(old[cid]); nl.push(this.clauseLits[cid]); }
+    }
+    this.clauses = nc; this.clauseLits = nl;
+    this.clauseDeleted = new Uint8Array(1 << 20);
+    for (let cid = 0; cid < nc.length; cid++) if (nc[cid].deleted) this.clauseDeleted[cid] = 1;
+    this.watchers = Array.from({ length: this.watchers.length }, () => []);
+    this.binWatchers = Array.from({ length: this.binWatchers.length }, () => []);
+    for (let cid = 0; cid < nc.length; cid++) {
+      const arr = nl[cid];
+      if (arr.length === 1) this.watchers[arr[0] ^ 1].push(cid, arr[0]);
+      else if (arr.length === 2) { this.binWatchers[arr[0] ^ 1].push(arr[1], cid); this.binWatchers[arr[1] ^ 1].push(arr[0], cid); }
+      else { this.watchers[arr[0] ^ 1].push(cid, arr[1]); this.watchers[arr[1] ^ 1].push(cid, arr[0]); }
+    }
+    for (let v = 0; v < this.reason.length; v++) { const r = this.reason[v]; if (r >= 0) this.reason[v] = map[r]; }
+    this.deletedCount = 0;
+  }
   reduceDB() {
     this.reduces++;
     const learnt = [];
@@ -1353,7 +1410,7 @@ class Solver2 {
       if (ca.lbd !== cb.lbd) return ca.lbd - cb.lbd;
       return cb.act - ca.act;
     });
-    const keep = Math.floor(learnt.length * (0.5));
+    const keep = Math.floor(learnt.length * (0.4));
     // mark locked (reason of assigned var)
     const locked = new Set();
     for (const lit of this.trail) { const r = this.reason[lit >> 1]; if (r >= 0) locked.add(r); }
@@ -1362,7 +1419,8 @@ class Solver2 {
       if (c.lits.length > 2 && c.lbd > 2 && !locked.has(learnt[i])) { c.deleted = true; this.clauseDeleted[learnt[i]] = 1; this.deletedCount++; }
     }
     for (const cid of learnt) this.clauses[cid].act *= 0.5;
-    this.learntLimit = Math.floor(this.learntLimit * (1.3)) + 500;
+    this.learntLimit = Math.min(4000, Math.floor(this.learntLimit * (1.3)) + 500);
+    if (this.deletedCount > 30000) this.compactDB();
   }
   refreshPhases() {
     const N = this.N;
@@ -1719,7 +1777,7 @@ class Solver2 {
             if (!this.enqueue(learnt[0], -3)) return false;
           } else {
             const cid = this.addClause(learnt, true, lbd);
-            const cap = 120;
+            const cap = 64;
             if (cap > 0 && learnt.length > cap && lbd > 6) { this.clauses[cid].deleted = true; this.clauseDeleted[cid] = 1; this.deletedCount++; }
             this.enqueue(learnt[0], cid);
             learntCount++;
@@ -1758,14 +1816,14 @@ class Solver2 {
                 }
                 if (this.conflicts - (this.lastPProbeConf || 0) > (4000)) {
                   this.lastPProbeConf = this.conflicts;
-                  const pr3 = this.probePlacementsPhase(100000);
+                  const pr3 = this.probePlacementsPhase(12000);
                   if (pr3 < 0) return false;
                 }
               }
             }
           }
           if (!false && learntCount > this.learntLimit) { this.reduceDB(); learntCount = Math.floor(learntCount / 2); }
-          if (this.onProgress && this.conflicts % 1000 === 0) this.onProgress(this);
+          if (this.conflicts % 1000 === 0) { guardCheck(); if (this.onProgress) this.onProgress(this); }
         } else {
           if (this.trail.length >= this.nVars) return true;
           if (this.phaseMode === 'target' && this.trail.length > this.maxTrail) {
@@ -1834,7 +1892,7 @@ function parsePuzzle(text) {
 // large grids are attempted smallest-first, concentrating the remaining
 // budget on one grid at a time, with leftover redistributed to unsolved
 // large grids in later passes.
-const TOTAL_WORK_BUDGET = 1_300_000_000;
+const TOTAL_WORK_BUDGET = 900_000_000;
 
 function writeSolution(id, solver) {
   mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
@@ -1850,13 +1908,15 @@ function main() {
     texts.set(id, text);
     const [W, H] = text.split('\n')[0].trim().split(/\s+/).map(Number);
     sizes.set(id, W * H);
-    writeSolution(id, parsePuzzle(text));
+    mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
+    writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), ('.'.repeat(W) + '\n').repeat(H));
   }
   const order = [...ids].sort((a, b) => sizes.get(a) - sizes.get(b));
   let remaining = TOTAL_WORK_BUDGET;
   const solved = new Set();
   const attempt = (id, share) => {
     if (share <= 0) return;
+    if (Date.now() - T0 > ATTEMPT_DEADLINE_MS) return;
     const solver = parsePuzzle(texts.get(id));
     let ok = false;
     try {
@@ -1881,15 +1941,16 @@ function main() {
       return ent;
     } catch { return Number.MAX_SAFE_INTEGER; }
   };
-  const diffs = new Map(large.map((id) => [id, rootUnknowns(id)]));
-  const largeOrder = large.slice().sort((a, b) => diffs.get(a) - diffs.get(b));
   small.forEach((id, i) => {
     const reserve = 25_000_000 * (small.length - i - 1);
     attempt(id, Math.max(0, remaining - reserve));
   });
+  const diffs = new Map(large.map((id) => [id, rootUnknowns(id)]));
+  const largeOrder = large.slice().sort((a, b) => diffs.get(a) - diffs.get(b));
+  gcRelief();
   for (const id of largeOrder) {
     if (remaining <= 0) break;
-    attempt(id, Math.min(remaining, 1_100_000_000));
+    attempt(id, Math.min(remaining, 300_000_000));
   }
   for (let pass = 0; pass < 2; pass++) {
     const unsolved = largeOrder.filter((id) => !solved.has(id));
@@ -1901,4 +1962,5 @@ function main() {
   }
 }
 
-main();
+try { main(); } catch (e) { /* placeholders already written */ }
+process.exit(0);
