@@ -6,27 +6,30 @@
 
 Entry for make.fun's [nonogram-solver-01-run-20261202](https://make.fun/bounty/nonogram-solver-01-run-20261202) bounty ("Build the best nonogram solver, 2 December 2026").
 
-## Method
+## Method (v2)
 
-A CDCL solver whose propagator is a complete O(n·k) dynamic-programming line
-solver (forward/backward placement tables giving, per line, the forced cells,
-the placement count, and per-cell filled counts):
+CDCL search over cell variables plus block-start (S) and prefix
+(P: start <= s) variables in an order encoding, with a complete DP line
+propagator run as lazy clause generation:
 
-- **Propagation**: line DP to a fixed point, interleaved with watched-literal
-  propagation of learned nogood clauses. Line-solve results and placement
-  counts are cached by exact line content.
-- **Learning**: 1UIP-style conflict analysis over line/clause reasons with
-  recursive clause minimization; learned clauses are kept by LBD
-  (literal-block distance) with activity tie-breaking.
-- **Decisions**: VSIDS activity ordering with target phases (phase snapshot
-  from the deepest trail reached); initial phases from root row/column
-  placement marginals.
-- **Restarts**: Glucose-style adaptive restarts on LBD averages.
-- **Placement probing**: every 100 conflicts, placements of the most
-  constrained line are probed — dead placements become nogood clauses, and
-  cells common to all surviving placements are implied with sound reasons.
-- **Budgeting**: deterministic work-unit budget (no clock reads), allocated
-  smallest-grid-first across the instance set, so output is byte-identical
+- **Propagation**: a forward/backward placement DP per line derives every
+  forced cell, block-start bound, and forbidden start, each carrying a
+  witness reason (the assigned cells that make the alternatives
+  infeasible). DP results are cached by exact line content, witnesses are
+  materialized lazily only when conflict analysis expands a reason, and
+  DP reasons are shrunk to near-minimal subsets before learning.
+- **Learning**: 1UIP conflict analysis over clause/DP reasons with
+  recursive clause minimization; learnt clauses kept by LBD with activity
+  tie-breaking; Glucose-style adaptive restarts.
+- **Decisions**: VSIDS branching on P variables, phases from damped
+  belief-propagation line marginals, then phase saving.
+- **Probing**: budgeted single-literal probes at the root and at restarts,
+  plus whole-placement probes of narrow lines — dead placements become
+  learnt clauses and cells common to all surviving placements are probed
+  in turn, turning survivors' agreement into level-0 implications.
+- **Budgeting**: deterministic work-unit budget (no clock reads in any
+  decision), allocated smallest-grid-first with the remaining budget
+  concentrated on one large grid at a time, so output is byte-identical
   across runs.
 
 ## I/O
@@ -34,15 +37,18 @@ the placement count, and per-cell filled counts):
 `node /bot/main.ts` reads `/input/<id>/puzzle.txt` (`<width> <height>`, then
 row clues, then column clues; `0` = empty clue) and writes
 `/output/<id>/solution.txt` (one `#`/`.` row per line). A format-valid
-placeholder is written for every instance before solving starts.
+placeholder is written for every instance before solving starts, and a
+solution is only written after it verifies against every clue.
 
 ## Practice result
 
 Official `grade-local` on the practice set (drand round 34439915):
-**600,000** — instances i001–i006 solved (1,000,000 each), i007–i010
-answered in format but unsolved; 18.8 s of the 60 s wall budget; two
-executions reproduced byte-for-byte. The house baseline (line-guess 1.0.0)
-scores 200,000 on the same set.
+**700,000** — instances i001–i006 and i008 solved (100,000 each), i007,
+i009, i010 answered in format but unsolved within the work budget; about
+36 s of the 60 s wall budget per execution; two executions reproduced
+byte-for-byte. The house baseline (line-guess 1.0.0) scores 200,000 on
+the same set. (v1 scored 600,000; v2's placement branching, reason
+shrinking, and probing crack the first of the large tier.)
 
 ## License
 
